@@ -14,9 +14,20 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as vscode from 'vscode'
 
+import {
+  BUILD_LOCK_HEARTBEAT_MS,
+  acquireBuildLock,
+  heartbeatBuildLock,
+  releaseBuildLock,
+} from '../core/build-lock'
 import { callersOf, calleesOf, clearCallGraphCache } from '../core/callgraph'
 import { hashContent64 } from '../core/hash'
-import { DEFAULT_INDEX_BUDGET, evaluateBudget, type BudgetReport } from '../core/index-budget'
+import {
+  DEFAULT_INDEX_BUDGET,
+  evaluateBudget,
+  exceedsBuildBudget,
+  type BudgetReport,
+} from '../core/index-budget'
 import { resolveIncludePaths } from '../core/include-resolve'
 import { buildIndex, indexRootsChanged } from '../core/indexer'
 import { createMutableIndex, createMutableIndexFromDeltas, type MutableSymbolIndex } from '../core/overlay-index'
@@ -76,6 +87,7 @@ import {
   executeCommand,
   isAbortError,
   showWarningMessage,
+  showWarningModal,
   withProgress,
   type ProgressLike,
 } from './util'
@@ -143,6 +155,8 @@ export class SymbolService implements vscode.Disposable {
   private readonly workspaceRootValue: string | undefined
   private readonly snapshotPathValue: string | undefined
   private readonly nameIndexPathValue: string | undefined
+  /** 跨窗口构建锁：与快照同目录（另一个窗口正在写快照时本窗口跳过重建）。 */
+  private readonly buildLockPathValue: string | undefined
 
   private snapshotValue: SymbolTable | undefined
   /** 当前快照的 mutable 视图（base + overlay），增量更新只改它。 */
@@ -209,6 +223,9 @@ export class SymbolService implements vscode.Disposable {
     this.snapshotPathValue = resolveSnapshotPath(context)
     this.nameIndexPathValue = this.snapshotPathValue
       ? path.join(path.dirname(this.snapshotPathValue), NAME_INDEX_FILE_NAME)
+      : undefined
+    this.buildLockPathValue = this.snapshotPathValue
+      ? path.join(path.dirname(this.snapshotPathValue), 'build.lock')
       : undefined
     this.onDidChange = this.changeEmitter.event
     this.onProgress = this.progressEmitter.event
@@ -594,32 +611,76 @@ export class SymbolService implements vscode.Disposable {
       return undefined
     }
 
-    this.buildingValue = true
-    this.lastErrorValue = undefined
-    this.progressValue = { phase: 'walk', done: 0, total: 0 }
-    this.progressEmitter.fire(this.progressValue)
-    this.changeEmitter.fire()
+    // 构建前规模警告：已有快照且超过预算时，重建可能吃数 GB 内存并卡死编辑器，
+    // 必须在设置 building / 获取锁之前让用户显式确认（首次构建没有统计，不提示）。
+    if (!(await this.confirmOverBudgetBuild(config))) {
+      return undefined
+    }
 
-    // 串行化 base 写者：build 自己的 base 写在 buildIndex 里，若此时还有 compaction 在
-    // compactSnapshot 中，它的 rename/清 delta 可能落在 build 的写之后，用旧 flat 覆盖新 base。
-    // compaction 从不等待 build（只通过 stale() 观察 buildingValue 提前放弃），不会死锁；
-    // 失败仅记日志，不能阻断本次重建。
-    const inFlightCompaction = this.compactPromise
-    if (inFlightCompaction) {
-      try {
-        await inFlightCompaction
-      } catch (error) {
-        this.logger.warn('in-flight compaction failed before rebuild', error)
+    // 跨窗口构建锁：必须在设置 building 之前获取（拿不到直接跳过，不启动进度/不发事件）。
+    // 同目录另一个窗口正在构建时提示用户等待或关闭对方；I/O 失败只记日志、降级为无锁构建。
+    const lockPath = this.buildLockPathValue
+    let lockAcquired = false
+    if (lockPath) {
+      const lock = await acquireBuildLock(lockPath)
+      if (lock.acquired) {
+        lockAcquired = true
+      } else if (lock.reason === 'held' && lock.holder && lock.holder.pid !== process.pid) {
+        this.logger.warn(`index build lock held by pid ${lock.holder.pid}; skipping rebuild`)
+        await showWarningMessage(
+          vscode.l10n.t(
+            'Another window is already building the index for this workspace. This window will skip the rebuild; wait for it to finish or close the other window and try again.',
+          ),
+        )
+        return undefined
+      } else {
+        this.logger.warn(`index build lock unavailable (${lock.reason}); continuing without lock`)
       }
     }
 
-    const generation = this.generation
-    const title = forced
-      ? vscode.l10n.t('Rebuilding Code Insight index…')
-      : vscode.l10n.t('Building Code Insight index…')
+    // 模态提示是异步的：期间可能有另一次 build 抢先；再次检查，避免同进程并发写快照。
+    if (this.buildingValue) {
+      if (lockAcquired && lockPath) {
+        await releaseBuildLock(lockPath)
+      }
+      this.logger.warn('index build already running; request ignored')
+      return undefined
+    }
 
+    let lockHeartbeat: ReturnType<typeof setInterval> | undefined
     let summary: BuildSummary | undefined
     try {
+      if (lockAcquired && lockPath) {
+        lockHeartbeat = setInterval(() => {
+          void heartbeatBuildLock(lockPath)
+        }, BUILD_LOCK_HEARTBEAT_MS)
+        lockHeartbeat.unref?.()
+      }
+
+      this.buildingValue = true
+      this.lastErrorValue = undefined
+      this.progressValue = { phase: 'walk', done: 0, total: 0 }
+      this.progressEmitter.fire(this.progressValue)
+      this.changeEmitter.fire()
+
+      // 串行化 base 写者：build 自己的 base 写在 buildIndex 里，若此时还有 compaction 在
+      // compactSnapshot 中，它的 rename/清 delta 可能落在 build 的写之后，用旧 flat 覆盖新 base。
+      // compaction 从不等待 build（只通过 stale() 观察 buildingValue 提前放弃），不会死锁；
+      // 失败仅记日志，不能阻断本次重建。
+      const inFlightCompaction = this.compactPromise
+      if (inFlightCompaction) {
+        try {
+          await inFlightCompaction
+        } catch (error) {
+          this.logger.warn('in-flight compaction failed before rebuild', error)
+        }
+      }
+
+      const generation = this.generation
+      const title = forced
+        ? vscode.l10n.t('Rebuilding Code Insight index…')
+        : vscode.l10n.t('Building Code Insight index…')
+
       summary = await withProgress(title, async (progress, progressToken) => {
         const controller = new AbortController()
         const tokenDisposables: vscode.Disposable[] = []
@@ -762,6 +823,12 @@ export class SymbolService implements vscode.Disposable {
       this.changeEmitter.fire()
       return undefined
     } finally {
+      if (lockHeartbeat) {
+        clearInterval(lockHeartbeat)
+      }
+      if (lockAcquired && lockPath) {
+        await releaseBuildLock(lockPath)
+      }
       this.buildingValue = false
       this.progressValue = undefined
       if (!this.disposed) {
@@ -867,6 +934,42 @@ export class SymbolService implements vscode.Disposable {
       .catch((error) => {
         this.logger.warn('budget warning prompt failed', error)
       })
+  }
+
+  /**
+   * 已有快照超出预算时弹模态警告：Configure Index Roots → 执行配置命令并取消本次构建；
+   * Continue → 继续；关闭对话框 → 取消。返回 true 表示可以开始构建。
+   */
+  private async confirmOverBudgetBuild(config: SiConfig): Promise<boolean> {
+    const snapshot = this.snapshotValue
+    if (!snapshot) {
+      return true
+    }
+    const exceeded = exceedsBuildBudget({
+      symbols: snapshot.entryCount ?? 0,
+      files: snapshot.fileCount ?? 0,
+      budget: {
+        maxSymbols: config.maxSymbols,
+        maxFiles: config.maxFiles,
+        hardMaxSymbols: DEFAULT_INDEX_BUDGET.hardMaxSymbols,
+      },
+    })
+    if (!exceeded || this.disposed) {
+      return true
+    }
+    const configureLabel = vscode.l10n.t('Configure Index Roots')
+    const continueLabel = vscode.l10n.t('Continue')
+    const message = vscode.l10n.t(
+      'The current index has {0} files and {1} symbols, above the configured budget. Rebuilding it can use several GB of memory and freeze the editor for a while. Narrowing sourceInsight.indexRoots or adding excludes is recommended.',
+      (snapshot.fileCount ?? 0).toLocaleString('en-US'),
+      (snapshot.entryCount ?? 0).toLocaleString('en-US'),
+    )
+    const answer = await showWarningModal(message, configureLabel, continueLabel)
+    if (answer === configureLabel) {
+      await executeCommand('si.configureRoots')
+      return false
+    }
+    return answer === continueLabel
   }
 
   /** 预算评估输入签名（符号数/文件数 + 可配置阈值）。 */

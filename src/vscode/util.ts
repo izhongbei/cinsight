@@ -398,6 +398,21 @@ export async function showWarningMessage(message: string, ...items: string[]): P
   return undefined
 }
 
+/**
+ * 模态警告（必须显式选择按钮；关闭对话框等价于取消，返回 undefined）。
+ * 用于重建超预算索引前的高风险确认。
+ */
+export async function showWarningModal(message: string, ...items: string[]): Promise<string | undefined> {
+  try {
+    if (typeof vscode.window.showWarningMessage === 'function') {
+      return await vscode.window.showWarningMessage(message, { modal: true }, ...items)
+    }
+  } catch (error) {
+    console.error('[code-insight] showWarningModal failed', error)
+  }
+  return undefined
+}
+
 export async function showErrorMessage(message: string, ...items: string[]): Promise<string | undefined> {
   try {
     if (typeof vscode.window.showErrorMessage === 'function') {

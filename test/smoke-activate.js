@@ -620,8 +620,17 @@ const vscode = {
       return undefined
     },
     showWarningMessage: async (message, ...items) => {
-      registrations.warnings.push({ message, items })
-      return registrations.warningChoice
+      // 支持 showWarningMessage(message, { modal: true }, ...items) 形态
+      let modal = false
+      if (items.length > 0 && items[0] && typeof items[0] === 'object') {
+        modal = items[0].modal === true
+        items = items.slice(1)
+      }
+      registrations.warnings.push({ message, items, modal })
+      if (registrations.warningChoice !== undefined) return registrations.warningChoice
+      // 构建前超预算的模态警告：冒烟默认选择 Continue，避免阻塞已有重建流程
+      if (modal && items.includes('Continue')) return 'Continue'
+      return undefined
     },
     showErrorMessage: async () => undefined,
     showQuickPick: async (items, options) => {

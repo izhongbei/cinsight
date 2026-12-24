@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.9 — 2026-12-24
+
+### English
+
+- **Pre-build warning for over-budget snapshots.** Before a build, if a snapshot already exists and its scale is above the configured `sourceInsight.maxSymbols` / `maxFiles` budget (or above the 6,000,000-symbol hard threshold), the service shows a **modal** warning: **Configure Index Roots** runs `si.configureRoots` and cancels the build, **Continue** proceeds, and closing the dialog cancels. First builds have no snapshot statistics and never prompt. The pure `exceedsBuildBudget` helper has its own unit test; the smoke mock answers **Continue** deterministically for the new modal.
+- **Per-workspace build lock (only one window builds).** New dependency-free core module `src/core/build-lock.ts` atomically creates `<storage>/build.lock` with `fs.open(path, 'wx')`, records `{pid, startedAt, heartbeatAt}`, steals stale (default 10 minutes), malformed or dead-holder locks with bounded retries, and only heartbeats/releases locks owned by its own pid. `service.build()` acquires the lock **before** setting `building` and before running `buildIndex`, heartbeats every 30 s with `unref`, and always clears the timer and releases the lock in the build's `finally` (cancel, abort, error or clear-cache path). If another window holds the lock the window logs, shows a warning and skips the rebuild without entering the building state; if lock I/O itself fails it logs and continues lock-free. Eight tests use real temp directories and the real filesystem.
+- **Lower `createSymbolTable` peak memory.** The name table is built in a single pass instead of `entries.map`, and the per-entry `{entry, nameId, fileIndex}` object array is replaced by a `Uint32Array` order plus typed per-entry nameId/fileIndex arrays. It sorts with the same comparison keys; an original-index tie-break preserves the old stable order. Output columns are identical: a new test compares 4,000 mixed same-line entries against the old object-sort order, and a 1,000,000-entry cross-version run matched every column. Synthetic benchmark (50,000 names / 5,000 files, `node --expose-gc`, `/usr/bin/time -v` peak RSS): **1M entries** old 996 ms / 389 MB vs new 839 ms / 392 MB (at this size the fixture's own entry generation dominates the peak, so it is essentially flat); **2M entries** 2.21 s / 705 MB vs 2.00 s / 580 MB (**-125 MB**); **3M entries** 3.68 s / 931 MB vs 3.52 s / 792 MB (**-139 MB**), heapUsed after the call 667 MB vs 504 MB. No store/delta/overlay format change.
+- **Version and tests.** 0.9.9, still **15 commands**, zero dependencies, local package only (no tag/publish). **391 → 401 tests**; compile, smoke and the perf harness (`rcios/plugin rcios/plat`) pass. README (EN + 中文) documents the new large-workspace behavior in Known limitations.
+
+### 中文
+
+- **构建前超预算警告**：已有快照且规模超过 `sourceInsight.maxSymbols` / `maxFiles` 预算（或超过 6,000,000 符号硬阈值）时，构建前会弹出**模态**警告：**配置索引目录** 执行 `si.configureRoots` 并取消本次构建，**继续** 才真正开始，直接关闭对话框也等同于取消。首次构建没有快照统计，不会提示。新增纯函数 `exceedsBuildBudget` 及其单测；冒烟 mock 对新模态默认回答 **继续**，保持已有重建流程稳定。
+- **按工作区的构建锁（同一时间只有一个窗口构建）**：新增零依赖核心模块 `src/core/build-lock.ts`，用 `fs.open(path, 'wx')` 原子创建 `<存储目录>/build.lock`，写入 `{pid, startedAt, heartbeatAt}`；持有者进程已退出、心跳超时（默认 10 分钟）或文件损坏时按有界重试偷锁；心跳/释放都只操作自己 pid 的锁。`service.build()` 在设置 `building` 之前、运行 `buildIndex` 之前获取锁，每 30 s 心跳（`unref`），并在构建的 `finally` 中始终清除定时器与释放锁（取消、abort、异常、清缓存路径都覆盖）。另一个窗口持锁时本窗口记录日志、弹出警告并跳过重建，且不进入 building 状态；锁自身 I/O 失败时记录日志并降级为无锁构建。8 个测试使用真实临时目录与真实文件系统。
+- **降低 `createSymbolTable` 峰值内存**：名字表改为单次循环构建，不再 `entries.map`；逐条目的 `{entry, nameId, fileIndex}` 对象数组替换为 `Uint32Array` 索引顺序 + 预计算的 nameId/fileIndex 类型化数组，比较键与旧实现一致，并在末尾用原索引兜底以保持旧稳定排序。输出列完全一致：新单测用 4,000 条同文件同行混合条目对比旧对象排序结果，1,000,000 条目的跨版本运行也逐列一致。合成基准（50,000 名字 / 5,000 文件，`node --expose-gc`，`/usr/bin/time -v` 峰值 RSS）：**100 万条目** 旧 996 ms / 389 MB，新 839 ms / 392 MB（此规模下峰值主要由基准自身生成条目主导，基本持平）；**200 万条目** 旧 2.21 s / 705 MB，新 2.00 s / 580 MB（**-125 MB**）；**300 万条目** 旧 3.68 s / 931 MB，新 3.52 s / 792 MB（**-139 MB**），调用后 heapUsed 667 MB vs 504 MB。store/delta/overlay 格式未改。
+- **版本与测试**：0.9.9，仍为 **15 个命令**、零依赖、只做本地打包（未打标签/未发布）。**391 → 401 个单测**；编译、冒烟与性能基准（`rcios/plugin rcios/plat`）通过。README（中英）在已知限制中补充了大型工作区的新行为。
+
 ## 0.9.8 — 2026-11-25
 
 ### English

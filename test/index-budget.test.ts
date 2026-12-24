@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { DEFAULT_INDEX_BUDGET, evaluateBudget } from '../src/core/index-budget'
+import { DEFAULT_INDEX_BUDGET, evaluateBudget, exceedsBuildBudget } from '../src/core/index-budget'
 
 const BUDGET = DEFAULT_INDEX_BUDGET
 
@@ -65,4 +65,21 @@ test('budget: exceeded wins even when files also breach the files budget', () =>
   assert.ok(report.message?.includes('hard maximum'))
   assert.ok(!report.message?.includes('files (budget'))
   assert.ok(report.suggestions.some((s) => s.includes('indexRoots')))
+})
+
+test('budget: exceedsBuildBudget matches evaluateBudget warn/exceeded thresholds', () => {
+  const ok = { symbols: BUDGET.maxSymbols, files: BUDGET.maxFiles, budget: BUDGET }
+  assert.equal(exceedsBuildBudget(ok), false)
+  assert.equal(
+    exceedsBuildBudget({ symbols: BUDGET.maxSymbols + 1, files: 1, budget: BUDGET }),
+    true,
+  )
+  assert.equal(
+    exceedsBuildBudget({ symbols: 1, files: BUDGET.maxFiles + 1, budget: BUDGET }),
+    true,
+  )
+  assert.equal(
+    exceedsBuildBudget({ symbols: BUDGET.hardMaxSymbols + 1, files: 1, budget: BUDGET }),
+    true,
+  )
 })

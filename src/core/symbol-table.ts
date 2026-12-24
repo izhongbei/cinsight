@@ -285,7 +285,12 @@ export function createSymbolTable(
   const sortedFiles = [...files].sort((a, b) => compareStrings(a.path, b.path))
   const fileIndexByPath = new Map(sortedFiles.map((file, index) => [file.path, index]))
 
-  const names = Array.from(new Set(entries.map((entry) => entry.name))).sort(compareStrings)
+  // 单次循环构建名字集合，避免 entries.map 生成与条目数等长的临时数组（大索引峰值内存）。
+  const nameSet = new Set<string>()
+  for (const entry of entries) {
+    nameSet.add(entry.name)
+  }
+  const names = Array.from(nameSet).sort(compareStrings)
   const nameIdByName = new Map(names.map((name, index) => [name, index]))
 
   // 条件字符串表：0 号固定为 ''（无条件），其余去重升序（快照编码结果稳定）。
@@ -307,22 +312,33 @@ export function createSymbolTable(
   const parents: readonly string[] = ['', ...Array.from(parentValues).sort(compareStrings)]
   const parentIdByValue = new Map(parents.map((parent, index) => [parent, index]))
 
-  const ordered = entries
-    .map((entry) => ({
-      entry,
-      nameId: nameIdByName.get(entry.name) ?? 0,
-      fileIndex: fileIndexByPath.get(entry.file) ?? 0,
-    }))
-    .sort(
-      (a, b) =>
-        a.nameId - b.nameId ||
-        a.fileIndex - b.fileIndex ||
-        a.entry.line - b.entry.line ||
-        a.entry.column - b.entry.column ||
-        a.entry.endLine - b.entry.endLine,
+  // 用索引数组排序，避免为每条目分配 {entry,nameId,fileIndex} 对象（5.3M 符号可省约
+  // 0.5–1 GB 峰值内存）。比较键与旧实现完全一致；末尾用原索引兜底，等价于旧
+  // Array.prototype.sort 的稳定排序，因此最终列数组逐项相同。
+  const entryCount = entries.length
+  const entryNameIds = new Uint32Array(entryCount)
+  const entryFileIndexes = new Uint32Array(entryCount)
+  for (let index = 0; index < entryCount; index++) {
+    const entry = entries[index]!
+    entryNameIds[index] = nameIdByName.get(entry.name) ?? 0
+    entryFileIndexes[index] = fileIndexByPath.get(entry.file) ?? 0
+  }
+  const order = new Uint32Array(entryCount)
+  for (let index = 0; index < entryCount; index++) {
+    order[index] = index
+  }
+  order.sort((a, b) => {
+    const left = entries[a]!
+    const right = entries[b]!
+    return (
+      entryNameIds[a]! - entryNameIds[b]! ||
+      entryFileIndexes[a]! - entryFileIndexes[b]! ||
+      left.line - right.line ||
+      left.column - right.column ||
+      left.endLine - right.endLine ||
+      a - b
     )
-
-  const entryCount = ordered.length
+  })
   const nameIds = new Uint32Array(entryCount)
   const fileIndexes = new Uint32Array(entryCount)
   const lines = new Uint32Array(entryCount)
@@ -336,20 +352,23 @@ export function createSymbolTable(
   const fileCounts = new Uint32Array(Math.max(sortedFiles.length, 1))
 
   for (let index = 0; index < entryCount; index++) {
-    const item = ordered[index]!
-    nameIds[index] = item.nameId
-    fileIndexes[index] = item.fileIndex
-    lines[index] = item.entry.line
-    endLines[index] = item.entry.endLine
-    columns[index] = Math.min(item.entry.column, 0xffff)
-    kinds[index] = KIND_CODES[item.entry.kind] ?? 0
-    const condition = item.entry.condition
+    const entryIndex = order[index]!
+    const entry = entries[entryIndex]!
+    const nameId = entryNameIds[entryIndex]!
+    const fileIndex = entryFileIndexes[entryIndex]!
+    nameIds[index] = nameId
+    fileIndexes[index] = fileIndex
+    lines[index] = entry.line
+    endLines[index] = entry.endLine
+    columns[index] = Math.min(entry.column, 0xffff)
+    kinds[index] = KIND_CODES[entry.kind] ?? 0
+    const condition = entry.condition
     conditionIds[index] =
       condition === undefined || condition === '' ? 0 : conditionIdByValue.get(condition) ?? 0
-    const parent = item.entry.parent
+    const parent = entry.parent
     parentIds[index] = parent === undefined || parent === '' ? 0 : parentIdByValue.get(parent) ?? 0
-    nameOffsets[item.nameId] = nameOffsets[item.nameId]! + 1
-    fileCounts[item.fileIndex] = fileCounts[item.fileIndex]! + 1
+    nameOffsets[nameId] = nameOffsets[nameId]! + 1
+    fileCounts[fileIndex] = fileCounts[fileIndex]! + 1
   }
   // nameOffsets 计数 -> 偏移
   let running = 0

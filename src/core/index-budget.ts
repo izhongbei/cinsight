@@ -60,3 +60,16 @@ export function evaluateBudget(input: {
   }
   return { ...base, level: 'ok', suggestions: [] }
 }
+
+/**
+ * 构建前检查：当前快照规模是否已超出预算（warn / exceeded 任一档都算）。
+ *
+ * 用上一次快照的统计量判断「这次重建会不会继续吃内存」；首次构建没有快照，不提示。
+ */
+export function exceedsBuildBudget(input: {
+  readonly symbols: number
+  readonly files: number
+  readonly budget: IndexBudget
+}): boolean {
+  return evaluateBudget(input).level !== 'ok'
+}
