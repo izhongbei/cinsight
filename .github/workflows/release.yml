@@ -1,0 +1,32 @@
+name: release
+
+# 为现有 v* tag 补齐 GitHub Release（notes 来自 CHANGELOG，附件为 Open VSX 上已发布的
+# 同版本 vsix）。由 GITHUB_TOKEN 创建（contents: write）。
+#
+# 触发方式：
+#   - 推送 ci/release-notes 分支（用于一次性回填历史 tag；回填完可删除该分支）
+#   - 手动 workflow_dispatch
+on:
+  push:
+    branches: [ci/release-notes]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-notes
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create missing GitHub releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/create-releases.sh
